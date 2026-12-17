@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_MAP_ENTRIES"],"fn":["contains_arrow_map"],"mod":["categorical"],"struct":["ToArrowConverter"]};
