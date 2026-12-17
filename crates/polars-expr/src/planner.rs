@@ -532,13 +532,15 @@ fn create_physical_expr_inner(
                 is_fallible_rec(truthy, expr_arena) || is_fallible_rec(falsy, expr_arena);
 
             // The output dtype is the supertype of the arms, which normally is
-            // resolved by the zip. As the ternary may return an arm as-is we
-            // have to cast it to the output dtype ourselves.
+            // resolved by the zip. As the ternary may return an arm as-is (or
+            // zip dynamic integer literals whose materialized dtypes differ
+            // from their dynamic supertype), we cast to the planned output
+            // dtype ourselves.
             let output_dtype = expr_arena
                 .get(expression)
                 .to_dtype(&ToFieldContext::new(expr_arena, schema))
                 .ok()
-                .filter(|dtype| !dtype.is_unknown());
+                .and_then(|dtype| dtype.materialize_unknown(false).ok());
 
             Ok(Arc::new(TernaryExpr::new(
                 predicate_phys,

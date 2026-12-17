@@ -1207,3 +1207,61 @@ def test_when_then_binary_offset_aggregated_lists() -> None:
         pl.when(m).then(bin.head(2)).otherwise(bin.tail(2))
     )
     assert_frame_equal(out, expected)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize("xs", [[1, 2], [1], [2], []])
+def test_when_then_dyn_int_different_sizes_31665(
+    engine: EngineType, xs: list[int]
+) -> None:
+    lf = pl.LazyFrame({"x": xs}, schema={"x": pl.Int64})
+    big_i64 = 1 << 40
+    expr = pl.when(pl.col("x") == 1).then(1).otherwise(big_i64)
+    expected = pl.DataFrame(
+        {"literal": [1 if v == 1 else big_i64 for v in xs]},
+        schema={"literal": pl.Int64},
+    )
+    assert_frame_equal(lf.select(expr).collect(engine=engine), expected)
+
+    big_u64 = 1 << 63
+    expr_u64 = pl.when(pl.col("x") == 1).then(1).otherwise(big_u64)
+    expected_u64 = pl.DataFrame(
+        {"literal": [1 if v == 1 else big_u64 for v in xs]},
+        schema={"literal": pl.UInt64},
+    )
+    assert_frame_equal(lf.select(expr_u64).collect(engine=engine), expected_u64)
+
+    expr_i128 = pl.when(pl.col("x") == 1).then(-1).otherwise(big_u64)
+    expected_i128 = pl.DataFrame(
+        {"literal": [-1 if v == 1 else big_u64 for v in xs]},
+        schema={"literal": pl.Int128},
+    )
+    assert_frame_equal(lf.select(expr_i128).collect(engine=engine), expected_i128)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_when_then_dyn_int_multi_chunk_and_group_by_31665(engine: EngineType) -> None:
+    df = pl.concat([pl.DataFrame({"x": [1]}), pl.DataFrame({"x": [2]})], rechunk=False)
+    big_i64 = 1 << 40
+    out = (
+        df.lazy()
+        .select(pl.when(pl.col("x") == 1).then(1).otherwise(big_i64))
+        .collect(engine=engine)
+    )
+    assert_frame_equal(out, pl.DataFrame({"literal": [1, big_i64]}))
+
+    big_u64 = 1 << 63
+    lf = pl.LazyFrame({"g": [1, 1, 2], "x": [1, 2, 1]})
+    grouped = (
+        lf.group_by("g", maintain_order=True)
+        .agg(
+            a=pl.when(pl.col("x") == 1).then(1).otherwise(big_u64),
+            b=pl.when(pl.col("x").sum() == 1).then(1).otherwise(big_u64),
+        )
+        .collect(engine=engine)
+    )
+    expected = pl.DataFrame(
+        {"g": [1, 2], "a": [[1, big_u64], [1]], "b": [big_u64, 1]},
+        schema={"g": pl.Int64, "a": pl.List(pl.UInt64), "b": pl.UInt64},
+    )
+    assert_frame_equal(grouped, expected)

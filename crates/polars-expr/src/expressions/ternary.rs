@@ -87,12 +87,46 @@ impl TernaryExpr {
         Ok(Column::new_empty(field.name, &dtype))
     }
 
-    /// Casts an arm we return directly to the output dtype of this expression.
+    /// Casts an arm to the planned output dtype of this expression.
     fn cast_arm(&self, arm: Column) -> PolarsResult<Column> {
         match &self.output_dtype {
             Some(dtype) if arm.dtype() != dtype => arm.cast(dtype),
             _ => Ok(arm),
         }
+    }
+
+    /// Casts both arms to the planned output dtype before zipping so dynamic
+    /// integer literals whose materialized dtypes differ from their dynamic
+    /// supertype do not widen unexpectedly.
+    fn zip_arms(
+        &self,
+        truthy: &Column,
+        mask: &BooleanChunked,
+        falsy: &Column,
+    ) -> PolarsResult<Column> {
+        let truthy = cast_column_ref(truthy, self.output_dtype.as_ref())?;
+        let falsy = cast_column_ref(falsy, self.output_dtype.as_ref())?;
+        truthy.zip_with(mask, falsy.as_ref())
+    }
+}
+
+fn cast_column_ref<'c>(
+    arm: &'c Column,
+    output_dtype: Option<&DataType>,
+) -> PolarsResult<Cow<'c, Column>> {
+    match output_dtype {
+        Some(dtype) if arm.dtype() != dtype => Ok(Cow::Owned(arm.cast(dtype)?)),
+        _ => Ok(Cow::Borrowed(arm)),
+    }
+}
+
+fn cast_series<'s>(
+    s: &'s Series,
+    output_dtype: Option<&DataType>,
+) -> PolarsResult<Cow<'s, Series>> {
+    match output_dtype {
+        Some(dtype) if s.dtype() != dtype => Ok(Cow::Owned(s.cast(dtype)?)),
+        _ => Ok(Cow::Borrowed(s)),
     }
 }
 
@@ -100,6 +134,7 @@ fn finish_as_iters<'a>(
     mut ac_truthy: AggregationContext<'a>,
     mut ac_falsy: AggregationContext<'a>,
     mut ac_mask: AggregationContext<'a>,
+    output_dtype: Option<&DataType>,
 ) -> PolarsResult<AggregationContext<'a>> {
     let ca = ac_truthy
         .iter_groups(false)
@@ -107,11 +142,11 @@ fn finish_as_iters<'a>(
         .zip(ac_mask.iter_groups(false))
         .map(|((truthy, falsy), mask)| {
             match (truthy, falsy, mask) {
-                (Some(truthy), Some(falsy), Some(mask)) => Some(
-                    truthy
-                        .as_ref()
-                        .zip_with(mask.as_ref().bool()?, falsy.as_ref()),
-                ),
+                (Some(truthy), Some(falsy), Some(mask)) => Some((|| {
+                    let truthy = cast_series(truthy.as_ref(), output_dtype)?;
+                    let falsy = cast_series(falsy.as_ref(), output_dtype)?;
+                    truthy.zip_with(mask.as_ref().bool()?, falsy.as_ref())
+                })()),
                 _ => None,
             }
             .transpose()
@@ -280,11 +315,15 @@ impl PhysicalExpr for TernaryExpr {
             falsy = op_falsy()?;
         };
 
-        truthy.zip_with(mask, &falsy)
+        self.zip_arms(&truthy, mask, &falsy)
     }
 
     fn to_field(&self, input_schema: &Schema) -> PolarsResult<Field> {
-        self.truthy.to_field(input_schema)
+        let mut field = self.truthy.to_field(input_schema)?;
+        if let Some(dtype) = &self.output_dtype {
+            field.dtype = dtype.clone();
+        }
+        Ok(field)
     }
 
     #[allow(clippy::ptr_arg)]
@@ -328,7 +367,10 @@ impl PhysicalExpr for TernaryExpr {
                     return arm.evaluate_on_groups(df, groups, state);
                 }
                 let field = arm.to_field(df.schema())?;
-                let dtype = field.dtype.materialize_unknown(true)?;
+                let dtype = match &self.output_dtype {
+                    Some(dtype) => dtype.clone(),
+                    None => field.dtype.materialize_unknown(true)?,
+                };
                 Ok(AggregationContext::from_agg_state(
                     LiteralScalar(Column::full_null(field.name, 1, &dtype)),
                     Cow::Borrowed(groups),
@@ -382,7 +424,7 @@ impl PhysicalExpr for TernaryExpr {
             if state.verbose() {
                 eprintln!("ternary agg: finish as iters due to non-unit literal")
             }
-            return finish_as_iters(ac_truthy, ac_falsy, ac_mask);
+            return finish_as_iters(ac_truthy, ac_falsy, ac_mask, self.output_dtype.as_ref());
         }
 
         if !has_aggregated && !non_aggregated_unknown_groups {
@@ -391,9 +433,11 @@ impl PhysicalExpr for TernaryExpr {
                 eprintln!("ternary agg: finish all not-aggregated or unit literal");
             }
 
-            let out = ac_truthy
-                .get_values()
-                .zip_with(ac_mask.get_values().bool()?, ac_falsy.get_values())?;
+            let out = self.zip_arms(
+                ac_truthy.get_values(),
+                ac_mask.get_values().bool()?,
+                ac_falsy.get_values(),
+            )?;
 
             for ac in [&ac_mask, &ac_truthy, &ac_falsy].into_iter() {
                 if matches!(ac.agg_state(), NotAggregated(_)) {
@@ -436,7 +480,7 @@ impl PhysicalExpr for TernaryExpr {
                     AggregatedScalar(c) => target.repeat(c),
                     _ => Ok(ac.get_values().clone()),
                 });
-                let out = truthy?.zip_with(mask?.bool()?, &falsy?)?;
+                let out = self.zip_arms(&truthy?, mask?.bool()?, &falsy?)?;
                 acs[t].finish_broadcast(target, out)?;
                 if state.verbose() {
                     eprintln!("ternary agg: finish NotAggregated with broadcast AggregatedScalar");
@@ -482,7 +526,7 @@ impl PhysicalExpr for TernaryExpr {
                         "ternary agg: finish as iters due to mix of AggregatedScalar and AggregatedList"
                     )
                 }
-                return finish_as_iters(ac_truthy, ac_falsy, ac_mask);
+                return finish_as_iters(ac_truthy, ac_falsy, ac_mask, self.output_dtype.as_ref());
             }
         }
 
@@ -535,7 +579,7 @@ impl PhysicalExpr for TernaryExpr {
                     ac_mask.get_values().clone()
                 };
 
-                let out = truthy.zip_with(mask.bool()?, &falsy)?;
+                let out = self.zip_arms(&truthy, mask.bool()?, &falsy)?;
 
                 // The output series is guaranteed to be aligned with expected
                 // offsets buffer of the result, so we construct the result
@@ -572,9 +616,11 @@ impl PhysicalExpr for TernaryExpr {
                     eprintln!("ternary agg: finish AggregatedScalar")
                 }
 
-                let out = ac_truthy
-                    .get_values()
-                    .zip_with(ac_mask.get_values().bool()?, ac_falsy.get_values())?;
+                let out = self.zip_arms(
+                    ac_truthy.get_values(),
+                    ac_mask.get_values().bool()?,
+                    ac_falsy.get_values(),
+                )?;
                 AggregatedScalar(out)
             },
             _ => {
